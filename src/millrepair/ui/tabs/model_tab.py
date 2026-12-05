@@ -490,8 +490,6 @@ class ModelTab(QWidget):
         trial = self._replaced(expression)
         result = calculate(trial)
         if payload.get("type") == "symbol":
-            if payload["name"] == "Q":
-                return f"Проверка: Q = {format_number(result.Q)}"
             if payload["name"] == "P_prod":
                 return f"Проверка: P_prod = {format_number(result.P_prod)}"
             context, errors = CompiledModel(trial).context(trial.regime())

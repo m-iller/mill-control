@@ -61,6 +61,7 @@ class UnitCalc:
 @dataclass
 class CalcResult:
     regime: dict[str, float]
+    resource_hours: float | None = None
     Q: float | None = None
     P_prod: float | None = None
     units: list[UnitCalc] = field(default_factory=list)
@@ -179,7 +180,6 @@ def calculate(
         result.errors.append(str(exc))
         ctx, ctx_errors = {}, []
     result.errors.extend(ctx_errors)
-    result.Q = _optional_metric(ctx, "Q", result.errors)
     result.P_prod = _optional_metric(ctx, "P_prod", result.errors)
 
     for prepared in compiled.modes:
@@ -206,7 +206,17 @@ def calculate(
         unit_result.t = min(good) if good else None
         messages = [f"{mode.mode}: {mode.error}" for mode in unit_result.modes if mode.error]
         unit_result.error = "; ".join(messages) if messages else None
+    modes = [mode for unit in result.units for mode in unit.modes]
+    if modes and not result.errors and all(not mode.error for mode in modes):
+        result.resource_hours = min(available_hours(mode) for mode in modes)
+        if result.P_prod is not None:
+            result.Q = result.P_prod * result.resource_hours
     return result
+
+
+def available_hours(mode: ModeCalc) -> float:
+    """Общая шкала времени для физического остатка и предельных состояний."""
+    return min(mode.R / mode.v, mode.t_det, mode.t_fail) if mode.R and mode.R > 0 else 0.0
 
 
 def reliability_curve(mode: ModeCalc, time: np.ndarray) -> np.ndarray | None:
@@ -274,8 +284,9 @@ def format_calc(model: Model, result: CalcResult) -> str:
         suffix = f" {units[name]}" if units.get(name) else ""
         lines.append(f"  {name} = {_fmt(value)}{suffix}")
     lines.append("")
-    lines.append(f"Q = {_fmt(result.Q)}")
-    lines.append(f"P_prod = {_fmt(result.P_prod)}")
+    lines.append(f"Общий остаточный ресурс = {_fmt(result.resource_hours)} ч")
+    lines.append(f"Q = {_fmt(result.Q)} т")
+    lines.append(f"P_prod = {_fmt(result.P_prod)} т/ч")
     lines.append("")
     for unit in result.units:
         lines.append(f"Узел {unit.name}: t = {_fmt(unit.t)} ч")

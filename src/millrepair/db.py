@@ -13,7 +13,7 @@ from typing import Any
 
 from platformdirs import user_data_dir
 
-from millrepair.io_json import load_default_model
+from millrepair.io_json import load_default_model, planning_symbols
 from millrepair.model import (
     FORMULA_ROLES,
     FailureMode,
@@ -27,7 +27,7 @@ from millrepair.model import (
 )
 from millrepair.util import parse_datetime, utcnow_iso
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE models (
@@ -222,6 +222,14 @@ class Database:
         elif int(row["version"]) > SCHEMA_VERSION:
             raise ModelError(f"база новее программы: версия схемы {row['version']}")
 
+        elif int(row["version"]) == 1:
+            with self.conn:
+                for record in self.list_models():
+                    model = self.load_model(record["id"])
+                    for i, symbol in enumerate(planning_symbols(model), start=len(model.symbols)):
+                        self._insert_symbol(model.id, symbol, i)
+                self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+
     def schema_version(self) -> int:
         row = self.conn.execute("SELECT version FROM schema_version").fetchone()
         if row is None:
@@ -342,7 +350,7 @@ class Database:
                 ),
             )
             model_id = int(cursor.lastrowid)
-            for index, symbol in enumerate(model.symbols):
+            for index, symbol in enumerate(model.symbols + planning_symbols(model)):
                 self._insert_symbol(model_id, symbol, index)
             for index, unit in enumerate(model.units):
                 self._insert_unit(model_id, unit, index)

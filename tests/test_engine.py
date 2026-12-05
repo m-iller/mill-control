@@ -165,7 +165,8 @@ def test_default_model_is_consistent_and_spread() -> None:
         assert unit.t is not None and unit.t > 0
         times.append(unit.t)
     assert max(times) / min(times) >= 1.5
-    assert result.Q is not None and result.Q > model.setting("Q_min")
+    assert result.resource_hours == min(m.R / m.v for u in result.units for m in u.modes)
+    assert result.Q == pytest.approx(result.P_prod * result.resource_hours)
     eps = model.setting("eps")
     mode = result.units[0].modes[0]
     curve = reliability_curve(mode, np.array([0.0, mode.t_fail]))

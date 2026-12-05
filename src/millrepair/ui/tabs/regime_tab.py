@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -18,17 +17,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from millrepair.model import BEARING_OBSERVATIONS
 from millrepair.ui import theme
 from millrepair.util import format_number
 
 _SETTINGS = (
-    ("Q_min", "Минимальный выпуск Q_min"),
-    ("P_min", "Минимальная производительность P_min"),
-    ("eps", "Порог гарантированного отказа ε"),
-    ("delta", "Допуск окна δ, ч"),
-    ("T_min", "Нижняя граница T_min, ч"),
-    ("T_max", "Верхняя граница T_max, ч"),
-    ("w_T", "Вес цели «максимальная наработка T»"),
+    ("repair_hours", "До начала ремонта, ч"),
+    ("target_tonnes", "План выпуска, т"),
+    ("reserve_pct", "Минимальный остаток, %"),
+    ("P_min", "Минимальная производительность, т/ч"),
+    ("eps", "Порог вероятности ε"),
+    ("p_pocket_min", "Давление кармана от, МПа"),
+    ("oil_flow_min", "Расход масла от, л/мин"),
+    ("oil_flow_max", "Расход масла до, л/мин"),
+    ("lam_min", "Минимальная относительная толщина плёнки λ"),
 )
 
 
@@ -43,21 +45,16 @@ class RegimeTab(QWidget):
         )
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.verticalHeader().setVisible(False)
-        self.criterion = QComboBox()
-        self.criterion.setObjectName("criterionCombo")
-        self.criterion.addItem("A — максимум узлов в окне", "A")
-        self.criterion.addItem("B — минимум недоработанного ресурса", "B")
         self._setting_edits: dict[str, QLineEdit] = {}
         form = QFormLayout()
-        form.addRow("Критерий", self.criterion)
         for name, label in _SETTINGS:
             edit = QLineEdit()
             edit.setObjectName(f"setting_{name}")
             self._setting_edits[name] = edit
             form.addRow(label, edit)
-        self.units = QTableWidget(0, 3)
+        self.units = QTableWidget(0, 2)
         self.units.setObjectName("unitWeightsTable")
-        self.units.setHorizontalHeaderLabels(["Узел", "Вес w", "Кратность k"])
+        self.units.setHorizontalHeaderLabels(["Узел", "Вес w"])
         self.units.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.message = QLabel("")
         self.message.setObjectName("regimeMessage")
@@ -70,7 +67,6 @@ class RegimeTab(QWidget):
         for table in (self.table, self.units):
             table.setAlternatingRowColors(True)
             table.verticalHeader().setVisible(False)
-        self.units.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
 
         regime_box = QGroupBox("Переменные режима")
         regime_layout = QVBoxLayout(regime_box)
@@ -86,9 +82,11 @@ class RegimeTab(QWidget):
         limits_layout.addLayout(form)
         limits_layout.addStretch(1)
 
-        units_box = QGroupBox("Узлы: вес и кратность замены")
+        units_box = QGroupBox("Использование ресурса узлов")
         units_layout = QVBoxLayout(units_box)
-        units_hint = QLabel("«Подбирать» перебирает число замен за цикл k от 1 до 4.")
+        units_hint = QLabel(
+            "Вес задаёт вклад узла в цель подбора. Для каждого узла действует обязательный запас."
+        )
         units_hint.setObjectName("hintLabel")
         units_hint.setWordWrap(True)
         units_layout.addWidget(units_hint)
@@ -124,13 +122,14 @@ class RegimeTab(QWidget):
             box.setCheckState(
                 Qt.CheckState.Checked if symbol.adjustable else Qt.CheckState.Unchecked
             )
+            if symbol.name in BEARING_OBSERVATIONS:
+                box.setCheckState(Qt.CheckState.Unchecked)
+                box.setFlags(Qt.ItemFlag.NoItemFlags)
             self.table.setItem(row, 6, box)
             self.table.item(row, 0).setData(Qt.ItemDataRole.UserRole, symbol.id)
-        index = self.criterion.findData(model.criterion)
-        if index >= 0:
-            self.criterion.setCurrentIndex(index)
         for name, edit in self._setting_edits.items():
             symbol = model.symbol(name)
+            edit.setEnabled(symbol is not None)
             edit.setText(
                 "" if symbol is None or symbol.value is None else format_number(symbol.value, 8)
             )
@@ -138,13 +137,6 @@ class RegimeTab(QWidget):
         for row, unit in enumerate(model.units):
             self._unit_cell(row, unit.name, unit.id)
             self.units.setItem(row, 1, QTableWidgetItem(format_number(unit.weight, 6)))
-            combo = QComboBox()
-            combo.addItem("подбирать", None)
-            for value in (1, 2, 3, 4):
-                combo.addItem(str(value), value)
-            selected = combo.findData(unit.multiplicity)
-            combo.setCurrentIndex(selected if selected >= 0 else 0)
-            self.units.setCellWidget(row, 2, combo)
         self.table.resizeColumnsToContents()
 
     def _save(self) -> None:
@@ -174,16 +166,9 @@ class RegimeTab(QWidget):
                     _float_cell(edit.text(), name),
                     comment="изменение ограничения",
                 )
-            self.window.db.set_criterion(model.id, self.criterion.currentData())
             for row, unit in enumerate(model.units):
                 weight = _float_cell(self.units.item(row, 1).text(), f"вес {unit.name}")
-                multiplicity = self.units.cellWidget(row, 2).currentData()
-                self.window.db.update_unit(
-                    unit.id,
-                    weight=weight,
-                    multiplicity=multiplicity,
-                    multiplicity_set=True,
-                )
+                self.window.db.update_unit(unit.id, weight=weight)
         except ValueError as exc:
             theme.set_state(self.message, "error")
             self.message.setText(str(exc))

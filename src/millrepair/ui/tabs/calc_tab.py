@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from millrepair.engine import CalcResult, calculate
-from millrepair.optimize import OptimizeResult, optimize
+from millrepair.optimize import OptimizeResult, optimize, pressure_window
 from millrepair.ui import theme
 from millrepair.ui.plots import PlotPanel
 from millrepair.util import format_display, format_number
@@ -97,7 +98,7 @@ class CalcTab(QWidget):
         self.calc_button.setObjectName("calcButton")
         self.calc_button.clicked.connect(self.calculate_current)
         theme.mark_primary(self.calc_button)
-        self.optimize_button = QPushButton("Подобрать режим и момент ремонта")
+        self.optimize_button = QPushButton("Подобрать режимы до ремонта")
         self.optimize_button.setObjectName("optimizeButton")
         self.optimize_button.clicked.connect(self.optimize_current)
         self.cancel_button = QPushButton("Остановить")
@@ -116,9 +117,9 @@ class CalcTab(QWidget):
 
         self.tile_q = _Tile("Выпуск Q", "Q")
         self.tile_p = _Tile("Производительность P_prod", "P_prod")
-        self.tile_first = _Tile("Первый отказ", "first")
-        self.tile_t = _Tile("Момент капремонта T", "T")
-        self.tile_window = _Tile("Узлов в окне", "window")
+        self.tile_first = _Tile("Общий остаточный ресурс", "first")
+        self.tile_t = _Tile("До ремонта", "T")
+        self.tile_window = _Tile("Интервалов плана", "window")
         tiles = QHBoxLayout()
         tiles.setSpacing(10)
         for tile in (self.tile_q, self.tile_p, self.tile_first, self.tile_t, self.tile_window):
@@ -234,23 +235,21 @@ class CalcTab(QWidget):
         self.progress.setValue(0)
         self.cancel_button.setEnabled(True)
         self.optimize_button.setEnabled(False)
-        self.summary.setText("Идёт подбор режима и кратностей…")
+        self.summary.setText("Идёт подбор режимов…")
         theme.set_state(self.summary, "info")
         self._thread.start()
 
     def _cancel(self) -> None:
         if self._thread is not None:
             self._thread.stop()
-            self.summary.setText("Останавливаем поиск после текущего поколения…")
+            self.summary.setText("Останавливаем поиск после текущей оценки…")
 
     def _on_progress(self, index: int, total: int, iteration: int, maxiter: int) -> None:
         total = max(total, 1)
         maxiter = max(maxiter, 1)
         fraction = (index + min(iteration, maxiter) / maxiter) / total
         self.progress.setValue(int(max(0.0, min(fraction, 1.0)) * 100))
-        self.summary.setText(
-            f"Вариант кратности {index + 1} из {total}, поколение {iteration} из {maxiter}"
-        )
+        self.summary.setText(f"Проверка режима {index + 1} из {total}")
 
     def _on_optimized(self, result: OptimizeResult) -> None:
         self.cancel_button.setEnabled(False)
@@ -311,8 +310,10 @@ class CalcTab(QWidget):
                 self._paint_row(row, theme.ERROR_SOFT)
         remarks = " ".join(result.errors)
         self.summary.setText(
-            f"Q = {format_number(result.Q)}    P_prod = {format_number(result.P_prod)}"
+            f"До исчерпания общего ресурса Q = {format_number(result.Q)} т    P_prod = {format_number(result.P_prod)} т/ч"
             + (f"    {remarks}" if remarks else "")
+            + "\n"
+            + pressure_window(self.window.model)
         )
         theme.set_state(self.summary, "error" if remarks else "info")
         self._show_metrics(result)
@@ -321,6 +322,7 @@ class CalcTab(QWidget):
         self.plots.draw(result, eps=self.window.model.setting("eps"))
         self._outputs = {
             "kind": "calc",
+            "resource_hours": result.resource_hours,
             "Q": result.Q,
             "P_prod": result.P_prod,
             "regime": result.regime,
@@ -330,113 +332,63 @@ class CalcTab(QWidget):
         }
 
     def _show_optimize(self, result: OptimizeResult) -> None:
+        stages = result.stages
+        symbols = {item.name: item for item in self.window.model.symbols}
+        keys = list(stages[0].regime) if stages else []
+        bearing = list(stages[0].bearing) if stages else []
+        units = list(stages[0].remaining) if stages else []
         headers = [
-            "Узел",
-            "Время до отказа t, ч",
-            "Замен за цикл k",
-            "Замена через T/k, ч",
-            "Использование ресурса",
-            "В окне",
-            "Замечание",
+            "Начало, ч",
+            "Конец, ч",
+            "P, т/ч",
+            "Выпуск, т",
+            "Накоплено, т",
+            "Общий остаток на конец, ч",
         ]
-        rows = [
-            [
-                unit.name,
-                format_display(unit.t, 5),
-                str(unit.k),
-                format_display(unit.replacement, 5),
-                "—" if unit.utilization is None else f"{unit.utilization * 100:.1f} %",
-                "да" if unit.in_window else "нет",
-                unit.error or "",
-            ]
-            for unit in result.units
-        ]
-        self._fill_table(headers, rows, numeric={1, 2, 3, 4})
-        self._csv = (
-            headers,
-            [
+        headers += [f"{k}, {symbols[k].units}" for k in keys + bearing]
+        headers += [f"Остаток · {u}, %" for u in units]
+        rows = []
+        total = 0.0
+        for stage in stages:
+            total += stage.tonnes
+            rows.append(
                 [
-                    unit.name,
-                    unit.t,
-                    unit.k,
-                    unit.replacement,
-                    unit.utilization,
-                    "да" if unit.in_window else "нет",
-                    unit.error or "",
+                    stage.start,
+                    stage.end,
+                    stage.rate,
+                    stage.tonnes,
+                    total,
+                    stage.resource_hours,
+                    *stage.regime.values(),
+                    *stage.bearing.values(),
+                    *(100 * stage.remaining[u] for u in units),
                 ]
-                for unit in result.units
-            ],
+            )
+        self._csv = headers, rows
+        self._fill_table(
+            headers,
+            [[format_display(x, 8) for x in row] for row in rows],
+            numeric=set(range(len(headers))),
         )
-        for row, unit in enumerate(result.units):
-            cell = self.table.item(row, 5)
-            cell.setForeground(QColor(theme.OK if unit.in_window else theme.ERROR))
-            if unit.error:
-                self._paint_row(row, theme.ERROR_SOFT)
         self.summary.setText(
-            f"{result.message}    T = {format_display(result.T, 5)} ч    "
-            f"Q = {format_number(result.Q)}    P_prod = {format_number(result.P_prod)}"
+            f"{result.message}  План {result.target:g} т. "
+            f"Обязательный остаток ≥ {result.reserve_pct:g} %."
         )
         theme.set_state(self.summary, "ok" if result.feasible else "error")
-        if result.calc is not None:
-            self._show_metrics(result.calc)
-        self.tile_t.show_value(f"{format_display(result.T, 5)} ч")
-        inside = sum(1 for unit in result.units if unit.in_window)
-        self.tile_window.show_value(
-            f"{inside} из {len(result.units)}",
-            "ok" if result.units and inside == len(result.units) else "",
-        )
-        if result.calc is not None:
-            self.plots.draw(
-                result.calc,
-                horizon=result.T,
-                multiplicities=result.multiplicities,
-                eps=self.window.model.setting("eps"),
-            )
-        self._outputs = {
-            "kind": "optimize",
-            "feasible": result.feasible,
-            "message": result.message,
-            "T": result.T,
-            "Q": result.Q,
-            "P_prod": result.P_prod,
-            "regime": result.regime,
-            "multiplicities": result.multiplicities,
-            "violations": result.violations,
-            "units": [
-                {
-                    "name": unit.name,
-                    "t": unit.t,
-                    "k": unit.k,
-                    "replacement": unit.replacement,
-                    "utilization": unit.utilization,
-                    "in_window": unit.in_window,
-                    "error": unit.error,
-                }
-                for unit in result.units
-            ],
-        }
+        self.tile_q.show_value(f"{format_display(result.Q)} т")
+        self.tile_p.show_value(f"{format_display(result.P_prod)} т/ч")
+        self.tile_first.caption.setText("Остаток к ремонту")
+        self.tile_first.show_value(f"{min(stages[-1].remaining.values()):.3%}" if stages else "—")
+        self.tile_t.show_value(f"{format_display(result.T)} ч")
+        self.tile_window.show_value(str(len(stages)))
+        self.plots.draw_plan(stages, symbols)
+        self._outputs = {"kind": "optimize", **asdict(result)}
 
     def _show_metrics(self, result: CalcResult) -> None:
-        model = self.window.model
-        units = {item.name: item.units for item in model.symbols}
-        for tile, name, value, minimum in (
-            (self.tile_q, "Q", result.Q, model.setting("Q_min")),
-            (self.tile_p, "P_prod", result.P_prod, model.setting("P_min")),
-        ):
-            suffix = f" {units[name]}" if units.get(name) else ""
-            state = ""
-            if value is not None and minimum > 0:
-                state = "ok" if value >= minimum else "error"
-            tile.show_value(format_display(value) + suffix, state)
-            tile.setToolTip(f"Нижняя граница: {format_display(minimum)}{suffix}")
-        timed = [unit for unit in result.units if unit.t is not None]
-        if timed:
-            first = min(timed, key=lambda unit: unit.t)
-            self.tile_first.show_value(f"{format_display(first.t, 5)} ч")
-            self.tile_first.caption.setText(f"Первый отказ: {first.name}")
-        else:
-            self.tile_first.show_value("—")
-            self.tile_first.caption.setText("Первый отказ")
+        self.tile_q.show_value(f"{format_display(result.Q)} т")
+        self.tile_p.show_value(f"{format_display(result.P_prod)} т/ч")
+        self.tile_first.caption.setText("Общий остаточный ресурс")
+        self.tile_first.show_value(f"{format_display(result.resource_hours)} ч")
 
     def _fill_table(
         self, headers: list[str], rows: list[list[str]], *, numeric: set[int] | None = None
@@ -473,7 +425,7 @@ class CalcTab(QWidget):
         self.window.db.save_result(
             model,
             kind=self._outputs["kind"],
-            criterion=model.criterion,
+            criterion="Использование ресурса" if self.last_kind == "optimize" else model.criterion,
             inputs={"regime": self._outputs.get("regime", {})},
             outputs=self._outputs,
         )

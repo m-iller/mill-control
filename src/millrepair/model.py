@@ -40,11 +40,16 @@ ROLE_LOCAL_NAMES: dict[str, frozenset[str]] = {
     "t_fail": frozenset({"R", "v", "t_det", "eta"}),
 }
 
+BEARING_OBSERVATIONS = frozenset({"gap_ratio", "T_bearing"})
+
 SYMBOL_KINDS: tuple[str, ...] = ("regime", "parameter", "derived", "technology")
 FORMULA_KINDS: tuple[str, ...] = ("derived", "technology")
 
 SETTING_DEFAULTS: dict[str, float] = {
     "eps": 0.05,
+    "target_tonnes": 10000,
+    "repair_hours": 140.0,
+    "reserve_pct": 1.0,
     "delta": 1000.0,
     "Q_min": 0.0,
     "P_min": 0.0,
@@ -174,7 +179,11 @@ class Model:
         return values
 
     def adjustable_symbols(self) -> list[Symbol]:
-        return [item for item in self.symbols if item.kind == "regime" and item.adjustable]
+        return [
+            item
+            for item in self.symbols
+            if item.kind == "regime" and item.adjustable and item.name not in BEARING_OBSERVATIONS
+        ]
 
 
 @dataclass
