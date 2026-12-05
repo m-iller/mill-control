@@ -21,7 +21,7 @@ def _open(tmp_path) -> Database:
 
 def test_seed_loads_once_and_schema_is_versioned(tmp_path) -> None:
     database = _open(tmp_path)
-    assert database.schema_version() == 1
+    assert database.schema_version() == 2
     database.migrate()
     assert len(database.list_models()) == 1
     model = database.load_active_model()
@@ -37,7 +37,7 @@ def test_seed_loads_once_and_schema_is_versioned(tmp_path) -> None:
 def test_formula_versions_rollback_and_single_active(tmp_path) -> None:
     database = _open(tmp_path)
     model = database.load_active_model()
-    symbol = model.symbol("Q")
+    symbol = model.symbol("Q_rate")
     assert symbol is not None and symbol.formula is not None
     original = symbol.formula.expression
     first_id = symbol.formula.version_id
@@ -49,14 +49,14 @@ def test_formula_versions_rollback_and_single_active(tmp_path) -> None:
         source="тест",
     )
     assert second_id != first_id
-    updated = database.load_active_model().symbol("Q")
+    updated = database.load_active_model().symbol("Q_rate")
     assert updated.formula.expression == "100"
     assert updated.formula.version_id == second_id
     history = database.formula_history(symbol_id=symbol.id, role="expression")
     assert [row["id"] for row in history] == [first_id, second_id]
     assert sum(row["is_active"] for row in history) == 1
     database.rollback_formula(first_id)
-    restored = database.load_active_model().symbol("Q")
+    restored = database.load_active_model().symbol("Q_rate")
     assert restored.formula.expression == original
     history = database.formula_history(symbol_id=symbol.id, role="expression")
     assert len(history) == 3
@@ -90,7 +90,9 @@ def test_result_keeps_formula_version_after_edit(tmp_path) -> None:
     stored = database.get_result(result_id)
     key = f"{model.units[0].name}/{mode.name}/wear_rate"
     assert stored["formula_versions"]["failure_modes"][key] == formula.version_id
-    assert stored["formula_versions"]["symbols"]["Q"] == model.symbol("Q").formula.version_id
+    assert (
+        stored["formula_versions"]["symbols"]["Q_rate"] == model.symbol("Q_rate").formula.version_id
+    )
     database.add_formula_version(
         failure_mode_id=mode.id,
         role="wear_rate",

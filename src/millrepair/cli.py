@@ -18,11 +18,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--db", type=Path, default=None, help="файл SQLite вместо каталога данных")
     parser.add_argument("--calc", action="store_true", help="посчитать текущий режим и выйти")
-    parser.add_argument("--optimize", action="store_true", help="подобрать режим и момент ремонта")
-    parser.add_argument("--version", action="store_true", help="показать версию")
     parser.add_argument(
-        "--maxiter", type=int, default=None, help="поколения differential_evolution"
+        "--optimize", action="store_true", help="подобрать график режимов до заданного ремонта"
     )
+    parser.add_argument("--repair-hours", type=float, help="наработка до ремонта, ч")
+    parser.add_argument("--target-tonnes", type=float, help="обязательный выпуск, т")
+    parser.add_argument("--version", action="store_true", help="показать версию")
+    parser.add_argument("--maxiter", type=int, default=None, help="глубина перебора режимов")
     parser.add_argument("--popsize", type=int, default=None, help="множитель размера популяции")
     parser.add_argument("--seed", type=int, default=None, help="зерно генератора для оптимизатора")
     return parser
@@ -60,6 +62,10 @@ def run_optimize(args: argparse.Namespace) -> int:
         return 1
     try:
         model = database.load_active_model()
+        for name in ("repair_hours", "target_tonnes"):
+            value = getattr(args, name)
+            if value is not None:
+                model.symbol(name).value = value
         result = optimize(
             model,
             measurements=database.list_measurements(model.id),
@@ -74,7 +80,7 @@ def run_optimize(args: argparse.Namespace) -> int:
     finally:
         database.close()
     print(format_optimize(result))
-    return 0
+    return 0 if result.feasible else 2
 
 
 def run_calc(db_path: Path | None = None) -> int:

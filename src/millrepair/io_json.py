@@ -279,3 +279,23 @@ def _text(value: Any) -> str:
     if not isinstance(value, str):
         raise ModelImportError("текстовое поле должно быть строкой")
     return value
+
+
+def planning_symbols(model: Model) -> list[Symbol]:
+    """Дополнить старые модели, сохранив их часовые формулы и версии."""
+    names = {"repair_hours", "reserve_pct", "target_tonnes"}
+    if all(model.symbol(key) for key in ("p_oil", "T_oil", "lam", "mu", "mu0")):
+        names.update(
+            (
+                "gap_ratio",
+                "T_bearing",
+                "p_pocket",
+                "cap_resistance",
+                "oil_flow",
+                "p_pocket_min",
+                "oil_flow_min",
+                "oil_flow_max",
+                "lam_min",
+            )
+        )
+    return [s for s in load_default_model().symbols if s.name in names and not model.symbol(s.name)]

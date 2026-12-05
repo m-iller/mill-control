@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QVBoxLayout, QWidget
 
 from millrepair.engine import CalcResult, unit_reliability, unit_residual_fraction
 from millrepair.ui import theme
@@ -22,10 +22,15 @@ class PlotPanel(QWidget):
         self.ax_reliability = self.figure.add_subplot(1, 2, 2)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        self.parameter = QComboBox()
+        self.parameter.currentIndexChanged.connect(self._plot_parameter)
+        self.stages = []
+        layout.addWidget(self.parameter)
         layout.addWidget(self.canvas)
         self.clear()
 
     def clear(self) -> None:
+        self.parameter.hide()
         for axis in (self.ax_residual, self.ax_reliability):
             axis.clear()
         self.ax_residual.set_title("Остаточный ресурс")
@@ -94,4 +99,38 @@ class PlotPanel(QWidget):
         for axis in (self.ax_residual, self.ax_reliability):
             if axis.lines:
                 axis.legend(fontsize=8, frameon=False, labelcolor=theme.TEXT)
+        self.canvas.draw_idle()
+
+    def draw_plan(self, stages, symbols):
+        self.clear()
+        self.stages = stages
+        self.ax_residual.set_title("Остаток к началу ремонта")
+        self.ax_reliability.set_title("График режима")
+        self.ax_reliability.set_ylabel("")
+        if not stages:
+            return
+        edges = [0] + [stage.end for stage in stages]
+        for unit in stages[0].remaining:
+            self.ax_residual.plot(edges, [1] + [s.remaining[unit] for s in stages], label=unit)
+        self.ax_residual.legend(fontsize=8)
+        self.parameter.blockSignals(True)
+        self.parameter.clear()
+        self.parameter.addItem("Производительность, т/ч", None)
+        for key in stages[0].regime:
+            self.parameter.addItem(f"{symbols[key].description}, {symbols[key].units}", key)
+        self.parameter.blockSignals(False)
+        self.parameter.show()
+        self._plot_parameter()
+
+    def _plot_parameter(self, *_):
+        if not self.stages:
+            return
+        key = self.parameter.currentData()
+        values = [stage.regime[key] if key else stage.rate for stage in self.stages]
+        edges = [0] + [stage.end for stage in self.stages]
+        axis = self.ax_reliability
+        axis.clear()
+        axis.stairs(values, edges, baseline=None, linewidth=2)
+        axis.set(xlabel="Наработка, ч", title=self.parameter.currentText(), xlim=(0, edges[-1]))
+        theme.style_axes(axis)
         self.canvas.draw_idle()

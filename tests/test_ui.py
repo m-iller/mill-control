@@ -34,7 +34,7 @@ def test_window_opens_with_default_model(window) -> None:
 
 
 def test_saved_formula_is_used_in_calculation(qtbot, window) -> None:
-    window.model_tab.tree.setCurrentItem(_find(window, name="Q"))
+    window.model_tab.tree.setCurrentItem(_find(window, name="Q_rate"))
     assert "G" in window.model_tab.editor.expression()
     window.model_tab.editor.editor.setPlainText("100")
     qtbot.mouseClick(window.model_tab.editor.save_button, Qt.MouseButton.LeftButton)
@@ -52,11 +52,11 @@ def test_saved_formula_is_used_in_calculation(qtbot, window) -> None:
     assert seen["count"] >= 2
     window.tabs.setCurrentWidget(window.calc_tab)
     qtbot.mouseClick(window.calc_tab.calc_button, Qt.MouseButton.LeftButton)
-    assert "Q = 100" in window.calc_tab.summary.text()
+    assert "P_prod = 100 т/ч" in window.calc_tab.summary.text()
 
 
 def test_bad_formula_shows_message_and_keeps_the_window(qtbot, window) -> None:
-    window.model_tab.tree.setCurrentItem(_find(window, name="Q"))
+    window.model_tab.tree.setCurrentItem(_find(window, name="Q_rate"))
     window.model_tab.editor.editor.setPlainText("1 +")
     qtbot.mouseClick(window.model_tab.editor.check_button, Qt.MouseButton.LeftButton)
     assert "синтаксическ" in window.model_tab.editor.message.text()
@@ -65,7 +65,7 @@ def test_bad_formula_shows_message_and_keeps_the_window(qtbot, window) -> None:
     assert "синтаксическ" in window.model_tab.editor.message.text()
     window.tabs.setCurrentWidget(window.calc_tab)
     qtbot.mouseClick(window.calc_tab.calc_button, Qt.MouseButton.LeftButton)
-    assert "Q = 72" in window.calc_tab.summary.text()
+    assert "P_prod = 72 т/ч" in window.calc_tab.summary.text()
 
 
 def test_calculate_fills_table_and_plots(qtbot, window) -> None:
@@ -116,8 +116,9 @@ def test_optimize_result_fills_tiles(qtbot, window) -> None:
     window.tabs.setCurrentWidget(window.calc_tab)
     result = optimize(window.model, seed=3, maxiter=2, popsize=3)
     window.calc_tab._show_optimize(result)
-    assert window.calc_tab.table.rowCount() == len(window.model.units)
-    assert "из" in window.calc_tab.tile_window.value.text()
+    assert result.feasible
+    assert window.calc_tab.table.rowCount() == len(result.stages)
+    assert int(window.calc_tab.tile_window.value.text()) == len(result.stages)
     assert window.calc_tab.tile_t.value.text().endswith("ч")
 
 

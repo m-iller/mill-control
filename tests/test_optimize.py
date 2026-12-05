@@ -36,8 +36,8 @@ def _sync_model() -> Model:
             Symbol(kind="parameter", name="delta", value=2000),
             Symbol(kind="parameter", name="Q_min", value=0),
             Symbol(kind="parameter", name="P_min", value=0),
-            Symbol(kind="parameter", name="T_min", value=6000),
-            Symbol(kind="parameter", name="T_max", value=14000),
+            Symbol(kind="parameter", name="repair_hours", value=9000),
+            Symbol(kind="parameter", name="target_tonnes", value=9000),
             Symbol(kind="parameter", name="w_T", value=0),
             Symbol(kind="technology", name="Q", formula=Formula("1")),
             Symbol(kind="technology", name="P_prod", formula=Formula("Q")),
@@ -50,35 +50,43 @@ def _sync_model() -> Model:
     )
 
 
-def test_optimizer_reaches_known_synchronization() -> None:
-    result = optimize(_sync_model(), maxiter=25, popsize=8, seed=1)
+def test_mixed_schedule_matches_tonnage_and_preserves_every_mode():
+    model = _sync_model()
+    model.symbol("P_prod").formula = Formula("u**2")
+    model.symbol("target_tonnes").value = 2700
+    result = optimize(model, seed=1)
     assert result.feasible, result.message
-    assert result.regime["u"] == pytest.approx(0.5, abs=0.04)
-    assert result.T == pytest.approx(10000, rel=0.04)
-    assert len(result.units) == 3
-    assert all(unit.in_window for unit in result.units)
-    assert all(unit.utilization == pytest.approx(1.0, abs=0.05) for unit in result.units)
+    assert len(result.stages) > 1
+    assert result.stages[-1].end == pytest.approx(9000)
+    assert sum((s.end - s.start) * s.rate for s in result.stages) == pytest.approx(2700)
+    for s in result.stages:
+        assert min(s.remaining.values()) >= 0.01 - 1e-10
 
 
-def test_optimizer_reports_q_min_infeasible() -> None:
+def test_unreachable_tonnage_returns_no_schedule():
     model = _sync_model()
-    model.criterion = "A"
-    model.symbol("Q").formula = Formula("u")
-    model.symbol("Q_min").value = 5
-    result = optimize(model, maxiter=4, popsize=4, seed=0)
-    assert result.feasible is False
-    assert any("Q" in item for item in result.violations)
-    assert "Допустимого решения нет" in result.message
+    model.symbol("target_tonnes").value = 9001
+    result = optimize(model)
+    assert not result.feasible and not result.stages
 
 
-def test_multiplicity_grid_is_enumerated() -> None:
+def test_repair_at_zero_resource_is_infeasible():
     model = _sync_model()
-    for unit in model.units:
-        unit.multiplicity = None
-    seen: set[int] = set()
+    model.symbol("repair_hours").value = 10000
+    model.symbol("target_tonnes").value = 10000
+    assert not optimize(model).feasible
 
-    def progress(event) -> None:
-        seen.add(event.index)
 
-    optimize(model, maxiter=1, popsize=2, seed=0, progress=progress)
-    assert seen == set(range(4**3))
+def test_capillary_clearance_and_bearing_temperature():
+    from millrepair.engine import CompiledModel
+    from millrepair.io_json import load_default_model
+
+    model = load_default_model()
+    c = CompiledModel(model)
+    a, _ = c.context(model.regime())
+    b, _ = c.context(model.regime() | {"gap_ratio": 1.2})
+    assert b["p_pocket"] / a["p_pocket"] == pytest.approx(0.733, abs=0.001)
+    assert b["oil_flow"] / a["oil_flow"] == pytest.approx(1.267, abs=0.001)
+    model.symbol("T_bearing").value = 90
+    result = optimize(model)
+    assert not result.feasible and "T_bearing" in result.message
