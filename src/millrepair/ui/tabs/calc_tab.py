@@ -270,7 +270,7 @@ class CalcTab(QWidget):
             "Скорость v",
             "Остаток R",
             "Среднее t_det, ч",
-            "Отказ t_fail, ч",
+            "До порога ε, ч",
             "Замечание",
         ]
         rows = []
@@ -308,9 +308,9 @@ class CalcTab(QWidget):
         for row, values in enumerate(rows):
             if values[6]:
                 self._paint_row(row, theme.ERROR_SOFT)
-        remarks = " ".join(result.errors)
+        remarks = " ".join([result.regime_issue, *result.errors]).strip()
         self.summary.setText(
-            f"До исчерпания общего ресурса Q = {format_number(result.Q)} т    P_prod = {format_number(result.P_prod)} т/ч"
+            f"Выпуск за допустимый срок Q = {format_number(result.Q)} т    P_prod = {format_number(result.P_prod)} т/ч"
             + (f"    {remarks}" if remarks else "")
             + "\n"
             + pressure_window(self.window.model)
@@ -373,6 +373,16 @@ class CalcTab(QWidget):
         self.summary.setText(
             f"{result.message}  План {result.target:g} т. "
             f"Обязательный остаток ≥ {result.reserve_pct:g} %."
+            + (
+                f" Дожитие по модели ≥ {result.survival_min:.1%}."
+                if result.survival_min is not None
+                else ""
+            )
+            + (
+                f" Класс мельче {result.class_size_um:g} мкм."
+                if result.class_size_um is not None
+                else ""
+            )
         )
         theme.set_state(self.summary, "ok" if result.feasible else "error")
         self.tile_q.show_value(f"{format_display(result.Q)} т")

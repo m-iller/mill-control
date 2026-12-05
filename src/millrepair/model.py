@@ -26,7 +26,7 @@ ROLE_TITLES: dict[str, str] = {
     "t_det": "Детерминированное время t_det",
     "eta": "Масштаб Вейбулла eta",
     "reliability": "Вероятность безотказной работы P(t)",
-    "t_fail": "Время гарантированного отказа t_fail",
+    "t_fail": "Время до порога вероятности ε",
 }
 
 # Имена, которые движок подставляет при расчёте вида отказа. В глобальном
@@ -40,7 +40,7 @@ ROLE_LOCAL_NAMES: dict[str, frozenset[str]] = {
     "t_fail": frozenset({"R", "v", "t_det", "eta"}),
 }
 
-BEARING_OBSERVATIONS = frozenset({"gap_ratio", "T_bearing"})
+BEARING_OBSERVATIONS = frozenset({"gap_ratio", "T_bearing", "T_bearing_rate"})
 
 SYMBOL_KINDS: tuple[str, ...] = ("regime", "parameter", "derived", "technology")
 FORMULA_KINDS: tuple[str, ...] = ("derived", "technology")

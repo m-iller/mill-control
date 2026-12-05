@@ -7,10 +7,16 @@ from dataclasses import dataclass, field
 from itertools import product
 
 import numpy as np
-from scipy.optimize import linprog
+from scipy.optimize import brentq, linprog
 from scipy.stats import qmc
 
-from millrepair.engine import CompiledModel, _evaluate_mode, available_hours, calculate
+from millrepair.engine import (
+    CompiledModel,
+    _evaluate_mode,
+    available_hours,
+    calculate,
+    operating_diagnostics,
+)
 from millrepair.model import Model
 
 
@@ -39,6 +45,8 @@ class OptimizeResult:
     T: float
     target: float
     reserve_pct: float
+    survival_min: float | None = None
+    class_size_um: float | None = None
     feasible: bool = False
     message: str = ""
     Q: float | None = None
@@ -46,7 +54,7 @@ class OptimizeResult:
     stages: list[Stage] = field(default_factory=list)
 
 
-def _points(model, count, seed):
+def _points(model, count, seed, compiled, target_rate):
     symbols = model.adjustable_symbols()
     current = model.regime()
     yield current
@@ -56,42 +64,32 @@ def _points(model, count, seed):
     corners = product(*bounds) if len(symbols) <= 8 else []
     sampler = qmc.LatinHypercube(len(symbols), seed=seed)
     sampled = qmc.scale(sampler.random(count), *zip(*bounds, strict=True))
-    for values in (*corners, *sampled):
-        yield current | {s.name: float(v) for s, v in zip(symbols, values, strict=True)}
-
-
-def _bearing(ctx):
-    """Допуски редуцированной модели опоры при заданном зазоре."""
-    diagnostics = {}
-    for key, lower, upper in (
-        ("p_pocket", "p_pocket_min", None),
-        ("oil_flow", "oil_flow_min", "oil_flow_max"),
-        ("lam", "lam_min", None),
-    ):
-        if lower not in ctx:
+    # Найти точку точного выпуска на срезе по подаче при каждом наборе остальных входов.
+    feed = next((s for s in symbols if s.name == "G"), None)
+    for values in (tuple(current[s.name] for s in symbols), *corners, *sampled):
+        point = current | {s.name: float(v) for s, v in zip(symbols, values, strict=True)}
+        yield point
+        if feed is None:
             continue
-        value = float(ctx[key])
-        if not (ctx[lower] <= value <= (ctx[upper] if upper else math.inf)) or not math.isfinite(
-            value
-        ):
-            raise ValueError(f"{key} вне допуска")
-        diagnostics[key] = value
-    return diagnostics
+
+        def mismatch(value, point=point):
+            ctx, errors = compiled.context(point | {"G": value})
+            if errors:
+                raise ValueError(errors[0])
+            return float(ctx["P_prod"]) - target_rate
+
+        try:
+            root = brentq(mismatch, feed.min_value, feed.max_value)
+        except (ValueError, KeyError, ArithmeticError):
+            continue
+        yield point | {"G": root}
 
 
-def _regime_context(model, compiled, point):
-    for s in model.symbols:
-        if s.kind == "regime" and (
-            s.name not in point
-            or not math.isfinite(point[s.name])
-            or (s.min_value is not None and point[s.name] < s.min_value)
-            or (s.max_value is not None and point[s.name] > s.max_value)
-        ):
-            raise ValueError(f"{s.name} вне заданных границ")
+def _diagnostics(model, compiled, point):
     ctx, errors = compiled.context(point)
     if errors:
         raise ValueError(errors[0])
-    return ctx
+    return operating_diagnostics(model, point, ctx)
 
 
 def pressure_window(model: Model) -> str:
@@ -114,7 +112,7 @@ def pressure_window(model: Model) -> str:
     issue = ""
     for value in np.linspace(low, high, 101):
         try:
-            _bearing(_regime_context(model, compiled, current | {"p_oil": value}))
+            _diagnostics(model, compiled, current | {"p_oil": value})
             if left is None:
                 left = value
             last = value
@@ -129,7 +127,7 @@ def pressure_window(model: Model) -> str:
         return f"При текущих входах допустимое давление подачи не найдено ({issue})."
     intervals = ", ".join(f"{a:.4g}–{b:.4g}" for a, b in ranges)
     try:
-        _bearing(_regime_context(model, compiled, current))
+        _diagnostics(model, compiled, current)
         status = "Текущий режим опоры в допуске."
     except (ValueError, KeyError, ArithmeticError) as exc:
         status = f"Текущий режим опоры вне допуска ({exc})."
@@ -152,7 +150,15 @@ def optimize(
     horizon = model.setting("repair_hours")
     target = model.setting("target_tonnes")
     reserve = model.setting("reserve_pct")
-    result = OptimizeResult(horizon, target, reserve)
+    survival = model.symbol("survival_min")
+    sieve = model.symbol("class_size_um")
+    result = OptimizeResult(
+        horizon,
+        target,
+        reserve,
+        survival.value if survival else None,
+        sieve.value if sieve else None,
+    )
 
     def fail(reason):
         result.message = reason
@@ -193,10 +199,17 @@ def optimize(
     if not np.all(np.isfinite(weights)) or min(weights) < 0 or sum(weights) <= 0:
         return fail("Укажите неотрицательные веса узлов и хотя бы один положительный вес.")
     points = list(
-        _points(model, max(1, maxiter * popsize * max(1, len(model.adjustable_symbols()))), seed)
+        _points(
+            model,
+            max(1, maxiter * popsize * max(1, len(model.adjustable_symbols()))),
+            seed,
+            compiled,
+            target / horizon,
+        )
     )
     candidates = []
     damage = []
+    life_usage = []
     rates = []
     diagnostics = []
     reasons = set()
@@ -206,15 +219,18 @@ def optimize(
         if progress and i % 16 == 0:
             progress(OptimizeProgress(i, len(points), 0, 1))
         try:
-            ctx = _regime_context(model, compiled, point)
+            ctx, errors = compiled.context(point)
+            if errors:
+                raise ValueError(errors[0])
             rate = float(ctx["P_prod"])
-            if not math.isfinite(rate) or rate < max(0, model.setting("P_min")):
+            if not math.isfinite(rate) or rate < max(0, model.setting("P_min")) - 1e-10:
                 raise ValueError("производительность ниже допуска")
             legacy = model.symbol("Q_min")
-            if legacy and legacy.units == "т/ч" and ctx.get("Q", rate) < legacy.value:
+            if legacy and legacy.units == "т/ч" and ctx.get("Q", rate) < legacy.value - 1e-10:
                 raise ValueError("часовой выход ниже прежнего допуска Q_min")
-            bearing = _bearing(ctx)
+            bearing = operating_diagnostics(model, point, ctx)
             column = []
+            life_column = []
             for prepared, initial in zip(compiled.modes, history, strict=True):
                 local = initial.curve_context
                 mode = _evaluate_mode(
@@ -226,9 +242,11 @@ def optimize(
                 )
                 if mode.error or mode.exhausted or available_hours(mode) <= 0:
                     raise ValueError(f"{mode.unit}: {mode.error or 'ресурс исчерпан'}")
-                column.append(horizon / available_hours(mode))
+                column.append(horizon * mode.v / mode.R)
+                life_column.append(horizon / available_hours(mode))
             candidates.append(point)
             damage.append(column)
+            life_usage.append(life_column)
             rates.append(rate)
             diagnostics.append(bearing)
         except (ValueError, KeyError, ArithmeticError) as exc:
@@ -237,13 +255,14 @@ def optimize(
         return fail("Нет допустимых режимов: " + "; ".join(sorted(reasons)))
     # Доли наработки. Строка матрицы — расход начального запаса одного вида отказа.
     matrix = np.asarray(damage).T
+    life = np.asarray(life_usage).T
     tonnes = np.array(rates) * horizon
     capacity = 1 - reserve / 100
     scale = max(1, target)
     solved = linprog(
         -(weights @ matrix),
-        A_ub=matrix,
-        b_ub=[capacity] * len(history),
+        A_ub=np.vstack([matrix, life]),
+        b_ub=[capacity] * (2 * len(history)),
         A_eq=[np.ones(len(rates)), tonnes / scale],
         b_eq=[1, target / scale],
         bounds=(0, 1),
@@ -254,11 +273,13 @@ def optimize(
             "Среди проверенных режимов нет решения для заданных выпуска, срока и запаса ресурса."
         )
     used = np.zeros(len(history))
+    life_used = np.zeros(len(history))
     elapsed = 0.0
     for i in np.flatnonzero(solved.x > 0):
         fraction = solved.x[i]
         end = elapsed + fraction * horizon
         used += fraction * matrix[:, i]
+        life_used += fraction * life[:, i]
         remaining = {
             u.name: min(
                 1 - value for m, value in zip(history, used, strict=True) if m.unit == u.name
@@ -272,7 +293,7 @@ def optimize(
                 candidates[i],
                 rates[i],
                 fraction * tonnes[i],
-                float(min((1 - used) * horizon / matrix[:, i])),
+                float(max(0, min((1 - life_used) * horizon / life[:, i]))),
                 diagnostics[i],
                 remaining,
             )
@@ -283,6 +304,7 @@ def optimize(
         not math.isclose(elapsed, horizon)
         or not math.isclose(total, target, rel_tol=1e-10, abs_tol=1e-8)
         or max(used) > capacity + 1e-10
+        or max(life_used) > capacity + 1e-10
         or max(used) >= 1
     ):
         result.stages.clear()
@@ -296,6 +318,10 @@ def optimize(
 
 def format_optimize(result: OptimizeResult) -> str:
     lines = [result.message, f"T = {result.T:g} ч, план {result.target:g} т"]
+    if result.survival_min is not None:
+        lines.append(f"Требуемая модельная вероятность дожития: {result.survival_min:.2%}")
+    if result.class_size_um is not None:
+        lines.append(f"Контрольный класс: мельче {result.class_size_um:g} мкм")
     for s in result.stages:
         settings = ", ".join(f"{key}={value:.6g}" for key, value in s.regime.items())
         lines.append(
