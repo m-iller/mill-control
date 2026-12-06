@@ -90,3 +90,27 @@ def test_capillary_clearance_and_bearing_temperature():
     model.symbol("T_bearing").value = 90
     result = optimize(model)
     assert not result.feasible and "T_bearing" in result.message
+
+
+def test_exact_production_floor_without_initial_feed_guess():
+    from millrepair.io_json import load_default_model
+
+    model = load_default_model()
+    model.symbol("target_tonnes").value = 8400
+    result = optimize(model, seed=3)
+    assert result.feasible, result.message
+    assert result.Q == pytest.approx(8400)
+    assert all(s.rate == pytest.approx(60) for s in result.stages)
+
+
+def test_survival_limit_blocks_plan_before_physical_exhaustion():
+    from millrepair.io_json import load_default_model
+
+    model = load_default_model()
+    for symbol in model.adjustable_symbols():
+        symbol.adjustable = False
+    model.symbol("repair_hours").value = 1000
+    model.symbol("target_tonnes").value = 72000
+    assert not optimize(model).feasible
+    model.symbol("survival_min").value = 0.5
+    assert optimize(model).feasible

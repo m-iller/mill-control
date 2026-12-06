@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
+from scipy.optimize import brentq
 
 from millrepair.expr import ExpressionError, compile_expression, evaluate
 from millrepair.model import (
@@ -40,6 +41,7 @@ class ModeCalc:
     t_det: float | None = None
     eta: float | None = None
     t_fail: float | None = None
+    survival_hours: float = math.inf
     consumed: float = 0.0
     error: str | None = None
     exhausted: bool = False
@@ -65,6 +67,7 @@ class CalcResult:
     Q: float | None = None
     P_prod: float | None = None
     units: list[UnitCalc] = field(default_factory=list)
+    regime_issue: str = ""
     errors: list[str] = field(default_factory=list)
 
     def unit(self, name: str) -> UnitCalc | None:
@@ -80,6 +83,7 @@ class _PreparedMode:
     mode: FailureMode
     expressions: dict[str, str]
     compiled: dict[str, Any]
+    mode_count: int
     error: str | None = None
 
 
@@ -101,10 +105,11 @@ class CompiledModel:
                 message = f"{item.name}: {exc}"
                 if message not in self.graph_errors:
                     self.graph_errors.append(message)
+        mode_count = sum(len(unit.failure_modes) for unit in model.units)
         self.modes: list[_PreparedMode] = []
         for unit in model.units:
             for mode in unit.failure_modes:
-                self.modes.append(_prepare_mode(unit, mode))
+                self.modes.append(_prepare_mode(unit, mode, mode_count))
 
     def context(
         self,
@@ -145,6 +150,47 @@ class CompiledModel:
         return value
 
 
+def bearing_diagnostics(ctx):
+    """Допуски редуцированной модели опоры при заданном зазоре."""
+    diagnostics = {}
+    for key, lower, upper in (
+        ("p_pocket", "p_pocket_min", None),
+        ("oil_flow", "oil_flow_min", "oil_flow_max"),
+        ("lam", "lam_min", None),
+    ):
+        if lower not in ctx:
+            continue
+        value = float(ctx[key])
+        if not (ctx[lower] <= value <= (ctx[upper] if upper else math.inf)) or not math.isfinite(
+            value
+        ):
+            raise ValueError(f"{key} вне допуска")
+        diagnostics[key] = value
+    return diagnostics
+
+
+def check_regime(model, point):
+    for s in model.symbols:
+        if s.kind == "regime" and (
+            s.name not in point
+            or not math.isfinite(point[s.name])
+            or (s.min_value is not None and point[s.name] < s.min_value)
+            or (s.max_value is not None and point[s.name] > s.max_value)
+        ):
+            raise ValueError(f"{s.name} вне заданных границ")
+
+
+def operating_diagnostics(model, point, ctx):
+    check_regime(model, point)
+    if any(
+        not (math.isfinite(ctx[k]) and ctx[k] > 0)
+        for k in ("class_size_um", "class_ref_um", "class_shape")
+        if k in ctx
+    ):
+        raise ValueError("Проверьте размеры сит и показатель распределения")
+    return bearing_diagnostics(ctx)
+
+
 def calculate(
     model: Model,
     *,
@@ -182,6 +228,11 @@ def calculate(
     result.errors.extend(ctx_errors)
     result.P_prod = _optional_metric(ctx, "P_prod", result.errors)
 
+    try:
+        operating_diagnostics(model, point, ctx)
+    except (ValueError, KeyError, ArithmeticError) as exc:
+        result.regime_issue = str(exc)
+
     for prepared in compiled.modes:
         consumed, measured, has_measurement = _resource_inputs(
             compiled,
@@ -206,8 +257,28 @@ def calculate(
         unit_result.t = min(good) if good else None
         messages = [f"{mode.mode}: {mode.error}" for mode in unit_result.modes if mode.error]
         unit_result.error = "; ".join(messages) if messages else None
+        if len(good) > 1 and not messages and unit_result.t > 0:
+            threshold = model.setting("eps")
+
+            def margin(t, unit=unit_result, threshold=threshold):
+                curve = unit_reliability(unit, np.asarray([t]))
+                if curve is None:
+                    raise ValueError("не удалось вычислить вероятность узла")
+                return float(curve[0]) - threshold
+
+            try:
+                if margin(0) >= 0 and margin(unit_result.t) <= 0:
+                    unit_result.t = brentq(margin, 0, unit_result.t)
+            except ValueError as exc:
+                unit_result.error = str(exc)
+                result.errors.append(str(exc))
     modes = [mode for unit in result.units for mode in unit.modes]
-    if modes and not result.errors and all(not mode.error for mode in modes):
+    if (
+        modes
+        and not result.regime_issue
+        and not result.errors
+        and all(not mode.error for mode in modes)
+    ):
         result.resource_hours = min(available_hours(mode) for mode in modes)
         if result.P_prod is not None:
             result.Q = result.P_prod * result.resource_hours
@@ -216,7 +287,11 @@ def calculate(
 
 def available_hours(mode: ModeCalc) -> float:
     """Общая шкала времени для физического остатка и предельных состояний."""
-    return min(mode.R / mode.v, mode.t_det, mode.t_fail) if mode.R and mode.R > 0 else 0.0
+    return (
+        min(mode.R / mode.v, mode.t_det, mode.t_fail, mode.survival_hours)
+        if mode.R and mode.R > 0
+        else 0.0
+    )
 
 
 def reliability_curve(mode: ModeCalc, time: np.ndarray) -> np.ndarray | None:
@@ -233,15 +308,16 @@ def reliability_curve(mode: ModeCalc, time: np.ndarray) -> np.ndarray | None:
 
 
 def unit_reliability(unit: UnitCalc, time: np.ndarray) -> np.ndarray | None:
-    """Вероятность узла — минимум P по видам отказа: узел жив, пока жив каждый вид."""
+    """Последовательная система с независимыми видами отказа."""
     curves = []
     for mode in unit.modes:
         curve = reliability_curve(mode, time)
-        if curve is not None:
-            curves.append(curve)
+        if curve is None:
+            return None
+        curves.append(np.broadcast_to(curve, np.shape(time)))
     if not curves:
         return None
-    return np.min(np.vstack(curves), axis=0)
+    return np.prod(np.stack(curves), axis=0)
 
 
 def residual_fraction(mode: ModeCalc, time: np.ndarray) -> np.ndarray | None:
@@ -285,6 +361,8 @@ def format_calc(model: Model, result: CalcResult) -> str:
         lines.append(f"  {name} = {_fmt(value)}{suffix}")
     lines.append("")
     lines.append(f"Общий остаточный ресурс = {_fmt(result.resource_hours)} ч")
+    if result.regime_issue:
+        lines.append(f"Режим вне допуска: {result.regime_issue}")
     lines.append(f"Q = {_fmt(result.Q)} т")
     lines.append(f"P_prod = {_fmt(result.P_prod)} т/ч")
     lines.append("")
@@ -320,7 +398,7 @@ def format_calc(model: Model, result: CalcResult) -> str:
     return "\n".join(lines)
 
 
-def _prepare_mode(unit: Unit, mode: FailureMode) -> _PreparedMode:
+def _prepare_mode(unit: Unit, mode: FailureMode, mode_count: int) -> _PreparedMode:
     expressions = {role: formula.expression for role, formula in mode.formulas.items()}
     compiled: dict[str, Any] = {}
     error = None
@@ -335,7 +413,12 @@ def _prepare_mode(unit: Unit, mode: FailureMode) -> _PreparedMode:
             error = str(exc)
             break
     return _PreparedMode(
-        unit=unit, mode=mode, expressions=expressions, compiled=compiled, error=error
+        unit=unit,
+        mode=mode,
+        expressions=expressions,
+        compiled=compiled,
+        mode_count=mode_count,
+        error=error,
     )
 
 
@@ -399,6 +482,26 @@ def _evaluate_mode_numbers(
         if t_fail < 0:
             raise ExpressionError("t_fail не может быть отрицательным")
         result.t_fail = t_fail
+        if "survival_min" in local:
+            minimum = local["survival_min"]
+            if not 0 < minimum < 1:
+                raise ExpressionError("Вероятность дожития должна лежать между 0 и 1")
+            # Равномерное распределение риска по видам отказа (граница объединения).
+            threshold = 1 - (1 - minimum) / prepared.mode_count
+
+            def margin(t):
+                prob = as_float(prepared.compiled["reliability"](local | {"t": t}), "P(t)")
+                if not 0 <= prob <= 1:
+                    raise ExpressionError("P(t) вне [0, 1]")
+                return prob - threshold
+
+            limit = min(t_det, t_fail, residual / wear)
+            if margin(0) <= 0:
+                result.survival_hours = 0.0
+            elif margin(limit) < 0:
+                result.survival_hours = brentq(margin, 0, limit)
+            else:
+                result.survival_hours = limit
         result.curve_context = _numeric_context(local)
     except Exception as exc:
         result.error = str(exc)

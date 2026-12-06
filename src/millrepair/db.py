@@ -27,7 +27,7 @@ from millrepair.model import (
 )
 from millrepair.util import parse_datetime, utcnow_iso
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE models (
@@ -222,12 +222,13 @@ class Database:
         elif int(row["version"]) > SCHEMA_VERSION:
             raise ModelError(f"база новее программы: версия схемы {row['version']}")
 
-        elif int(row["version"]) == 1:
+        elif int(row["version"]) < SCHEMA_VERSION:
             with self.conn:
                 for record in self.list_models():
                     model = self.load_model(record["id"])
                     for i, symbol in enumerate(planning_symbols(model), start=len(model.symbols)):
                         self._insert_symbol(model.id, symbol, i)
+                    self._upgrade_physics(model.id)
                 self.conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
 
     def schema_version(self) -> int:
@@ -354,7 +355,98 @@ class Database:
                 self._insert_symbol(model_id, symbol, index)
             for index, unit in enumerate(model.units):
                 self._insert_unit(model_id, unit, index)
+            self._upgrade_physics(model_id)
         return model_id
+
+    def _upgrade_physics(self, model_id):
+        """Обновить типовые выражения v0.2/v0.3 с сохранением прежних версий."""
+        model = self.load_model(model_id)
+        if model.symbol("mu_film") or not all(
+            model.symbol(key)
+            for key in ("p_pocket", "Ra1", "Ra2", "k_Q", "b_mu", "n0", "T_bearing", "c_s")
+        ):
+            return
+        default = load_default_model()
+        new_names = (
+            "Rq_journal",
+            "Rq_liner",
+            "mu_film",
+            "T_bearing_rate",
+            "c_pocket",
+            "class_size_um",
+            "class_ref_um",
+            "class_shape",
+            "Cw_ref",
+            "yield_slope",
+            "class_yield",
+            "survival_min",
+            "N_tooth",
+            "w_ref",
+        )
+        for i, name in enumerate(new_names, start=len(model.symbols)):
+            if model.symbol(name):
+                continue
+            symbol = default.symbol(name)
+            if name == "c_pocket":
+                symbol.value = model.symbol("c_s").value * 2
+            if name == "N_tooth" and model.symbol("N0") and model.symbol("z_cycles"):
+                cycles = model.symbol("z_cycles").value
+                if cycles and cycles > 0:
+                    symbol.value = model.symbol("N0").value / cycles
+            self._insert_symbol(model_id, symbol, i)
+
+        def replace(old, expected, new, *, symbol_id=None, mode_id=None):
+            if old is None or old.expression != expected:
+                return False
+            self.conn.execute(
+                "UPDATE formula_versions SET is_active = 0 WHERE id = ?", (old.version_id,)
+            )
+            self._insert_formula_row(
+                symbol_id=symbol_id,
+                failure_mode_id=mode_id,
+                role="wear_rate" if mode_id else "expression",
+                formula=new,
+            )
+            return True
+
+        for name, old, target in (
+            ("Q_rate", "G * k_Q * (1 - k_n_Q * abs(n/n0 - 1))", "Q_rate"),
+            ("Q", "G * k_Q * (1 - k_n_Q * abs(n/n0 - 1))", "Q_rate"),
+            ("h_min", "c_h * sqrt(mu * n / p_m) + c_s * p_oil", "h_min"),
+            ("lam", "h_min / (Ra1 + Ra2)", "lam"),
+        ):
+            symbol = model.symbol(name)
+            if symbol:
+                replace(symbol.formula, old, default.symbol(target).formula, symbol_id=symbol.id)
+        self.conn.execute(
+            "UPDATE symbols SET description = ? WHERE model_id = ? AND name = 'eps' AND description = ?",
+            (
+                default.symbol("eps").description,
+                model_id,
+                "Вероятность, задающая гарантированный отказ",
+            ),
+        )
+        defaults = {m.name: m for u in default.units for m in u.failure_modes}
+        for unit in model.units:
+            for mode in unit.failure_modes:
+                for name, old in (
+                    (
+                        "Контактная усталость зубьев",
+                        "(n * 60 * z_cycles) / (N0 * (sigma_Hlim / sigma_H)**q_H)",
+                    ),
+                    ("Эрозия патрубка", "k_n * A * Cw * w**m_n"),
+                ):
+                    if mode.name == name and replace(
+                        mode.formulas.get("wear_rate"),
+                        old,
+                        defaults[name].formulas["wear_rate"],
+                        mode_id=mode.id,
+                    ):
+                        if mode.rate_parameter == "N0":
+                            self.conn.execute(
+                                "UPDATE failure_modes SET rate_parameter = 'N_tooth' WHERE id = ?",
+                                (mode.id,),
+                            )
 
     def copy_model(self, model_id: int, new_name: str) -> int:
         source = self.load_model(model_id)

@@ -21,7 +21,7 @@ def _open(tmp_path) -> Database:
 
 def test_seed_loads_once_and_schema_is_versioned(tmp_path) -> None:
     database = _open(tmp_path)
-    assert database.schema_version() == 2
+    assert database.schema_version() == 3
     database.migrate()
     assert len(database.list_models()) == 1
     model = database.load_active_model()

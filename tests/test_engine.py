@@ -165,7 +165,7 @@ def test_default_model_is_consistent_and_spread() -> None:
         assert unit.t is not None and unit.t > 0
         times.append(unit.t)
     assert max(times) / min(times) >= 1.5
-    assert result.resource_hours == min(m.R / m.v for u in result.units for m in u.modes)
+    assert result.resource_hours == min(m.survival_hours for u in result.units for m in u.modes)
     assert result.Q == pytest.approx(result.P_prod * result.resource_hours)
     eps = model.setting("eps")
     mode = result.units[0].modes[0]
@@ -173,3 +173,30 @@ def test_default_model_is_consistent_and_spread() -> None:
     assert curve is not None
     assert curve[0] == pytest.approx(1.0, abs=1e-8)
     assert curve[1] == pytest.approx(eps, rel=1e-5)
+
+
+def test_bearing_wear_and_current_admissibility():
+    model = load_default_model()
+    ref = calculate(model)
+    for regime in ({"gap_ratio": 1.2}, {"T_bearing": 69}):
+        trial = calculate(model, regime=regime)
+        assert trial.Q is not None and trial.resource_hours < ref.resource_hours
+        assert trial.unit("Подшипники").modes[0].v > ref.unit("Подшипники").modes[0].v
+    for regime in ({"T_bearing": 90}, {"T_bearing_rate": 10}):
+        trial = calculate(model, regime=regime)
+        assert trial.regime_issue and trial.Q is None and trial.resource_hours is None
+
+
+def test_sieve_concentration_and_series_reliability():
+    from millrepair.engine import unit_reliability
+
+    model = load_default_model()
+    coarse = calculate(model)
+    assert calculate(model, regime={"Cw": 0.55}).P_prod > coarse.P_prod
+    model.symbol("class_size_um").value /= 2
+    assert calculate(model).P_prod < coarse.P_prod
+    unit = coarse.unit("Привод")
+    grid = np.array([unit.t, 10000])
+    product = np.prod([reliability_curve(m, grid) for m in unit.modes], axis=0)
+    assert unit_reliability(unit, grid) == pytest.approx(product)
+    assert product[0] == pytest.approx(model.setting("eps"))
